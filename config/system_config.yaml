@@ -1,0 +1,66 @@
+llm_config_path: ~/.opencrowd/llm_config.yaml
+runtime_dir: ~/.opencrowd/runtime
+skillbase_dir: ~/.opencrowd/skills
+task_skill_roots:
+  - ~/.opencrowd/skills
+enable_task_environment_discovery: false
+prompt_dir: prompts
+planner_reference_skills: []
+worker_default_skills: []
+task_skill_candidate_limit: 24
+task_skill_proposal_limit: 8
+task_skill_stage_cap: 1
+task_skill_timeout_sec: 45
+task_skill_repair_timeout_sec: 20
+task_skill_max_tokens: 900
+task_skill_temperature: 0.0
+skill_match_limit: 6
+allow_multiple_skill_matches: true
+task_required_skills_only_when_present: false
+enable_specialized_routes: false
+
+max_parallel_bots: 2
+planner_max_tokens: 2200
+planner_temperature: 0.15
+worker_max_tokens: 3200
+worker_temperature: null
+worker_max_turns: 12
+validation_worker_max_turns: 3
+worker_backend: eva
+worker_communication_mode: native_multi_agent
+worker_forward_command_template: ""
+worker_evolver_model_name: ""
+command_timeout_sec: 600
+validation_command_timeout_sec: 120
+validation_script_timeout_sec: 150
+llm_timeout_sec: 300
+heartbeat_interval_sec: 12
+skill_name_prompt_limit: 120
+session_history_window: 20
+session_recent_turns_keep: 4
+session_task_brief_limit: 6
+session_active_fact_limit: 8
+session_compact_max_tokens: 800
+session_compact_temperature: 0.1
+planner_timeout_sec: 90
+planner_repair_timeout_sec: 30
+planner_memory_chars: 3200
+planner_guidance_max_chars: 22000
+planner_reasoning_effort: medium
+planner_repair_reasoning_effort: low
+loop_rewrite_max_tokens: 900
+loop_rewrite_temperature: 0.1
+exploratory_loop_max_rounds: 3
+post_validation_max_rounds: 2
+simple_task_char_limit: 180
+simple_task_keywords:
+  - 并行
+  - workflow
+  - 编排
+  - pipeline
+  - benchmark
+  - 对比
+  - 多智能体
+  - 多阶段
+  - 拆解
+  - 依赖
