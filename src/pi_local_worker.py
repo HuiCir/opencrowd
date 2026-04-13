@@ -12,6 +12,24 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# Import UTF-8 safe I/O utilities
+try:
+    from utils.io_helpers import read_text_safe, write_text_safe, subprocess_run_utf8
+except ImportError:
+    # Fallback if io_helpers not available
+    def read_text_safe(path, encoding='utf-8'):
+        return Path(path).read_text(encoding=encoding)
+    
+    def write_text_safe(path, content, encoding='utf-8', mkdir_parents=True):
+        if mkdir_parents:
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(content, encoding=encoding)
+    
+    def subprocess_run_utf8(*args, **kwargs):
+        kwargs.setdefault('encoding', 'utf-8')
+        kwargs.setdefault('errors', 'replace')
+        return subprocess.run(*args, **kwargs)
+
 from opencrowd_runtime.tools.base import Tool
 from opencrowd_runtime.tools.registry import ToolRegistry
 from opencrowd_runtime.tools.web import WebFetchTool, WebSearchTool
@@ -108,7 +126,8 @@ def _strip_frontmatter(content: str) -> str:
 
 
 def _parse_skill_metadata(skill_md: Path) -> tuple[str, str]:
-    raw = skill_md.read_text(encoding="utf-8")
+    # Use UTF-8 safe read to prevent encoding issues on Windows
+    raw = read_text_safe(skill_md)
     body = raw
     name = skill_md.parent.name
     description = ""
@@ -1157,6 +1176,63 @@ class LocalPiExecutionUnit:
             return bool(known_artifacts)
         return all(Path(path).exists() for path in self.expected_outputs)
 
+    def _scan_workspace_for_new_files(self) -> list[str]:
+        """Scan workspace directory for files created during this stage execution.
+        
+        This is a fallback mechanism to detect artifacts when expected_outputs is empty
+        and the LLM didn't explicitly mention created files in its response text.
+        
+        Returns:
+            List of absolute paths to files found in workspace (excluding system dirs)
+        """
+        new_files = []
+        try:
+            # Scan the worker's session workspace
+            scan_dirs = [self.default_cwd]
+            
+            # Also check runs directory if it exists
+            runs_dir = self.default_cwd / "runs"
+            if runs_dir.exists():
+                scan_dirs.append(runs_dir)
+            
+            exclude_patterns = {'.git', '__pycache__', '.pytest_cache', 'node_modules'}
+            
+            for scan_dir in scan_dirs:
+                if not scan_dir.exists():
+                    continue
+                    
+                for file_path in scan_dir.rglob("*"):
+                    if file_path.is_file():
+                        # Skip excluded directories
+                        if any(excluded in file_path.parts for excluded in exclude_patterns):
+                            continue
+                        
+                        # Skip very large files (>10MB) - likely not task outputs
+                        try:
+                            if file_path.stat().st_size > 10 * 1024 * 1024:
+                                continue
+                        except OSError:
+                            continue
+                        
+                        # Check if file was modified recently (within last 5 minutes)
+                        try:
+                            mtime = file_path.stat().st_mtime
+                            import time
+                            if time.time() - mtime < 300:  # 5 minutes
+                                abs_path = str(file_path.resolve())
+                                if abs_path not in new_files:
+                                    new_files.append(abs_path)
+                        except OSError:
+                            continue
+            
+            # Limit to most recent 10 files to avoid overwhelming context
+            return sorted(new_files, key=lambda p: Path(p).stat().st_mtime, reverse=True)[:10]
+            
+        except Exception as e:
+            # Don't fail stage completion due to scanning errors
+            append_log(self.system_log, f"WORKSPACE_SCAN_ERROR: {e}")
+            return []
+
     def _build_retry_message(self, *, final_text: str, validation_result: dict[str, str], outputs_ready: bool) -> str:
         issues: list[str] = []
         missing = [path for path in self.expected_outputs if not Path(path).exists()]
@@ -1193,6 +1269,16 @@ class LocalPiExecutionUnit:
         validation = parse_validation_signal(final_text) if is_validation_stage else {"result": "", "summary": "", "notes": ""}
         outputs_ready = self._outputs_ready(known_artifacts)
         bundle_ready = self._bundle_ready()
+        
+        # CRITICAL FIX: When expected_outputs is empty, check filesystem for ANY created files
+        # This prevents false "stage_incomplete" errors when worker creates files but doesn't mention them in text
+        if not self.expected_outputs and not known_artifacts:
+            # Scan workspace for recently created files
+            workspace_files = self._scan_workspace_for_new_files()
+            if workspace_files:
+                known_artifacts.extend(workspace_files)
+                outputs_ready = True
+        
         deliverable_ready = outputs_ready and bundle_ready
         validation_status = validation.get("result", "") or ("passed" if outputs_ready else "missing")
         if is_validation_stage and validation_status == "failed":

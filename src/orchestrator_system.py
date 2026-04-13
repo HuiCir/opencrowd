@@ -1251,10 +1251,13 @@ class SkillVectorIndex:
         self._documents: list[tuple[str, str]] = []
         self._matrix: Any | None = None
         self._embedder: Any | None = None
+        self._embedder_failed: bool = False
         self._ready = False
 
     @property
     def available(self) -> bool:
+        if self._embedder_failed:
+            return False
         return bool(TextEmbedding is not None and np is not None)
 
     def set_documents(self, documents: list[tuple[str, str]]) -> None:
@@ -1268,14 +1271,20 @@ class SkillVectorIndex:
         if not self.available:
             return None
         if self._embedder is None:
-            cache_dir = str(self.cache_dir) if self.cache_dir else None
-            self._embedder = TextEmbedding(
-                model_name=self.model_name,
-                cache_dir=cache_dir,
-                threads=1,
-                providers=["CPUExecutionProvider"],
-                lazy_load=True,
-            )
+            try:
+                cache_dir = str(self.cache_dir) if self.cache_dir else None
+                self._embedder = TextEmbedding(
+                    model_name=self.model_name,
+                    cache_dir=cache_dir,
+                    threads=1,
+                    providers=["CPUExecutionProvider"],
+                    lazy_load=True,
+                )
+            except Exception:
+                # If embedding model cannot be loaded (e.g., network/proxy issues),
+                # mark embedder as failed and return None
+                self._embedder_failed = True
+                return None
         return self._embedder
 
     def _build(self) -> bool:
@@ -8913,7 +8922,78 @@ class OrchestratorEngine:
                 s for s in pending.values()
                 if all(dep in outcomes and outcomes[dep].success for dep in s.depends_on)
             ]
+            
             if not ready:
+                # CRITICAL FIX: Attempt deadlock recovery via automatic repair stage creation
+                failed_stages = {
+                    sid: out for sid, out in outcomes.items() 
+                    if not out.success and sid in stage_lookup
+                }
+                
+                # Check if we have repair rounds remaining
+                current_round = loop_context.get("round_index", 0)
+                max_repair_rounds = self.config.get("execution", {}).get("max_repair_rounds", 2)
+                
+                if failed_stages and current_round < max_repair_rounds:
+                    append_log(self.system_log, 
+                        f"PLAN_DEADLOCK_DETECTED task={task_id} "
+                        f"failed_stages={list(failed_stages.keys())} "
+                        f"current_round={current_round}/{max_repair_rounds} "
+                        f"triggering_automatic_repair"
+                    )
+                    
+                    # Create repair stages for each failed dependency
+                    new_stages_created = []
+                    for failed_stage_id, failed_outcome in failed_stages.items():
+                        try:
+                            original_stage = stage_lookup[failed_stage_id]
+                            
+                            # Generate repair stage ID
+                            repair_stage_id = f"r{current_round + 1}_repair_{failed_stage_id}"
+                            
+                            # Create repair stage with context from failure
+                            repair_stage = Stage(
+                                stage_id=repair_stage_id,
+                                title=f"[Round {current_round + 1}] Repair {original_stage.title}",
+                                description=(
+                                    f"The previous stage '{failed_stage_id}' failed with error: {failed_outcome.error[:200]}.\n"
+                                    f"Original objective: {original_stage.description[:300]}\n\n"
+                                    f"Please analyze the failure and create/fix the required outputs."
+                                ),
+                                depends_on=[],  # Repair stages don't depend on anything (they're independent)
+                                skill_names=original_stage.skill_names,
+                                expected_outputs=original_stage.expected_outputs,
+                                delivery_contract=original_stage.delivery_contract,
+                            )
+                            
+                            pending[repair_stage_id] = repair_stage
+                            stage_lookup[repair_stage_id] = repair_stage
+                            new_stages_created.append(repair_stage_id)
+                            
+                            append_log(self.system_log,
+                                f"AUTOMATIC_REPAIR_STAGE created={repair_stage_id} "
+                                f"for_failed_stage={failed_stage_id} "
+                                f"error={failed_outcome.error[:100]}"
+                            )
+                            
+                        except Exception as e:
+                            append_log(self.system_log,
+                                f"AUTOMATIC_REPAIR_FAILED stage={failed_stage_id} error={str(e)}"
+                            )
+                    
+                    if new_stages_created:
+                        # Increment round counter
+                        loop_context["round_index"] = current_round + 1
+                        
+                        append_log(self.system_log,
+                            f"REPAIR_ROUND_STARTED task={task_id} "
+                            f"round={current_round + 1} "
+                            f"new_stages={new_stages_created}"
+                        )
+                        
+                        continue  # Continue loop to execute newly created repair stages
+                
+                # If no repair possible or max rounds reached, exit with deadlock
                 append_log(self.system_log, f"PLAN_DEADLOCK task={task_id} pending={list(pending.keys())}")
                 break
 
